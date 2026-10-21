@@ -578,6 +578,8 @@
       .qty-count { min-width: 18px; text-align: center; }
     }
   </style>
+  <!-- Address search (OpenStreetMap / Photon — free, no API key) -->
+  <script src="../assets/addr-search.js?v=1"></script>
 </head>
 <body>
 
@@ -619,7 +621,7 @@ const CONFIG = {
 };
 
 // ── Serviceable apartments ─────────────────────────────────────
-// The customer picks their building via Google Places; we match the
+// The customer picks their building via address search; we match the
 // result against this list. Names are never listed in the UI — only the
 // customer's own matched apartment is echoed back to them.
 // fee:true apartments pay a flat ₹50 delivery fee, waived at ₹599+.
@@ -1342,31 +1344,30 @@ function removeCoupon() {
   updateTotalPill();
 }
 
-function initAptAutocomplete() {
-  if (!window.google) return;
+(function initAptSearch() {
+  if (!window.AddrSearch) return;
   const input = document.getElementById('f-addr');
-  const ac = new google.maps.places.Autocomplete(input, {
-    types: ['geocode', 'establishment'],
-    componentRestrictions: { country: 'in' },
-    fields: ['name', 'formatted_address'],
-  });
-  ac.addListener('place_changed', () => {
-    const place = ac.getPlace();
-    const text  = ((place && place.name) || '') + ', ' + ((place && place.formatted_address) || input.value);
-    const apt   = matchApt(text);
+  AddrSearch.attach(input, { onPick: pl => {
+    const apt = matchApt(pl.label);
     if (apt) setApt(apt);
-    else     showAptNo(text.replace(/^, /, ''));
-  });
+    else     showAptNo(pl.label);
+  }});
   // Typed but never picked a suggestion — still try to match on blur.
   input.addEventListener('blur', () => {
     if (APT || !input.value.trim()) return;
     setTimeout(() => {
-      if (APT) return; // place_changed may have fired meanwhile
+      if (APT) return; // a suggestion pick may have landed meanwhile
       const apt = matchApt(input.value);
       if (apt) setApt(apt);
     }, 300);
   });
-}
+  // Enter on typed text (no suggestion highlighted) — same match.
+  input.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.defaultPrevented || APT) return;
+    const apt = matchApt(input.value);
+    if (apt) setApt(apt);
+  });
+})();
 
 // Returning customer: restore their apartment (and details below) so the
 // form is one tap from ordering again.
@@ -1927,9 +1928,6 @@ window.addEventListener('appinstalled', () =>
 
   setTimeout(() => document.getElementById('install-banner').classList.add('show'), 5000);
 })();
-</script>
-<script async
-  src="https://maps.googleapis.com/maps/api/js?key=AIzaSyCgf8f9fU5bWD1u1fmmgOi4wjia3G6JrwY&libraries=places&loading=async&callback=initAptAutocomplete">
 </script>
 </body>
 </html>
