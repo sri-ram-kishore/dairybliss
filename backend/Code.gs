@@ -14,7 +14,7 @@ const SHEET_ID         = '1JqZ6YhCldPSaS9S-RPm4vpJM9CHlr67OLY5HEajZHvQ';
 // Bump on every redeploy. Shown in /debug so we can tell exactly which
 // deployed version answered a given Telegram message (used to diagnose
 // stale/duplicate responses coming from an old deployment).
-const CODE_VERSION = '2026-12-23-b';
+const CODE_VERSION = '2026-12-23-c';
 
 // This project's deployed web app URL (the single active deployment —
 // same URL all the frontends post to). Hardcoded because
@@ -2149,7 +2149,7 @@ function matchDate(cell, dateStr) {
 // Delivery dates fully paused across all apartments (e.g. a one-off week
 // where we're not delivering) — format 'yyyy-MM-dd'. Remove the entry once
 // that week has passed; this is not a recurring schedule change.
-const SUSPENDED_DATES = ['2026-12-26'];
+const SUSPENDED_DATES = ['2026-12-26', '2026-12-30'];
 
 /**
  * Returns the next n delivery dates (Wed=3, Sat=6) with an open/closed flag.

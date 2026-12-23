@@ -1249,7 +1249,7 @@ function scrollToSection(id) {
 }
 
 // No-delivery dates, 'yyyy-MM-dd'. Keep in sync with orders/, index.html and Code.gs.
-const SUSPENDED_DATES = ['2026-12-26'];
+const SUSPENDED_DATES = ['2026-12-26', '2026-12-30'];
 function nextDeliveryDate(weekday) {
   const now   = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
