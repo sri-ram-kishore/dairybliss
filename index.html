@@ -437,6 +437,8 @@
     // Next delivery runs, cutoff-aware (order by 8 PM the evening before).
     // Paneer ships on the sooner of the next Wed/Sat; Specials next Saturday.
     const CUTOFF_HOUR = 20;
+    // No-delivery dates, 'yyyy-MM-dd'. Keep in sync with orders/, ops/ and Code.gs.
+    const SUSPENDED_DATES = ['2026-12-26'];
     const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
     const DAYS3  = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
     let PANEER_NEXT_L = '', SAT_NEXT_L = '';
@@ -446,6 +448,8 @@
       for (let offset = 1; offset < 15; offset++) {
         const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
         if (d.getDay() !== targetDay) continue;
+        const iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        if (SUSPENDED_DATES.includes(iso)) continue;
         const cutoff = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1, CUTOFF_HOUR, 0, 0);
         if (now < cutoff) return d;
       }

@@ -1248,11 +1248,15 @@ function scrollToSection(id) {
   window.scrollTo({ top, behavior: 'smooth' });
 }
 
+// No-delivery dates, 'yyyy-MM-dd'. Keep in sync with orders/, index.html and Code.gs.
+const SUSPENDED_DATES = ['2026-12-26'];
 function nextDeliveryDate(weekday) {
   const now   = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const days  = (weekday - today.getDay() + 7) % 7 || 7;
-  const d = new Date(today); d.setDate(d.getDate() + days); return d;
+  const d = new Date(today); d.setDate(d.getDate() + days);
+  while (SUSPENDED_DATES.includes(isoDate(d))) d.setDate(d.getDate() + 7);
+  return d;
 }
 function fmtDate(d) {
   const DAYS   = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
