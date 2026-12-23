@@ -6,7 +6,7 @@
 //  retried via Background Sync.
 // ============================================================
 
-const CACHE_NAME = 'dairy-bliss-v11';
+const CACHE_NAME = 'dairy-bliss-v12';
 
 // Assets to precache on install (all order apps + shared shell)
 const PRECACHE_ASSETS = [
@@ -64,23 +64,9 @@ self.addEventListener('fetch', event => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Pass external API calls straight to network (no cache)
-  const isExternal =
-    url.hostname.includes('razorpay.com')     ||
-    url.hostname.includes('script.google.com') ||
-    url.hostname.includes('wa.me');
-
-  if (isExternal) {
-    event.respondWith(
-      fetch(request).catch(() =>
-        new Response(
-          JSON.stringify({ status: 'queued' }),
-          { headers: { 'Content-Type': 'application/json' } }
-        )
-      )
-    );
-    return;
-  }
+  // Leave external API calls alone. Never fake a reply here: the page has
+  // to see a failed order as failed, or it won't queue it for retry.
+  if (url.origin !== self.location.origin) return;
 
   // Network-first for pages: users always get the latest deploy,
   // with the cached copy (then the precached shell) as offline fallback.

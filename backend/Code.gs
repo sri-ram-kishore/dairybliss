@@ -14,7 +14,7 @@ const SHEET_ID         = '1JqZ6YhCldPSaS9S-RPm4vpJM9CHlr67OLY5HEajZHvQ';
 // Bump on every redeploy. Shown in /debug so we can tell exactly which
 // deployed version answered a given Telegram message (used to diagnose
 // stale/duplicate responses coming from an old deployment).
-const CODE_VERSION = '2026-07-31-a';
+const CODE_VERSION = '2026-12-23-a';
 
 // This project's deployed web app URL (the single active deployment —
 // same URL all the frontends post to). Hardcoded because
@@ -353,22 +353,59 @@ function extrasRs(x) {
 // ── ORDER HANDLING ───────────────────────────────────────────
 
 function handleOrder(data) {
-  if (!isOrdersEnabled()) {
-    return jsonOk({ ok: false, paused: true,
-      message: "We're not taking orders right now. Check back soon!" });
+  // Paid online with details already parked in the Pending tab: settle
+  // from there. Checked before the pause/date gates — money already taken
+  // must never be turned away.
+  if (data.rzpOrderId) {
+    const settled = settlePendingOrder(data.rzpOrderId, data.rzpPaymentId, false);
+    if (settled.found) return jsonOk({ orderId: settled.orderIds[0] || '', pending: !settled.saved });
   }
 
-  if (data.deliveryDate && !isDateOrderable(data.deliveryDate)) {
-    return jsonOk({ ok: false, paused: true,
-      message: "Orders for that date are now closed. Please choose an available date." });
+  // A phone that lost the first reply re-sends the same order with the
+  // same clientRef — answer with the original ID instead of adding a row.
+  const cache  = CacheService.getScriptCache();
+  const refKey = data.clientRef ? 'ORDER_REF_' + String(data.clientRef).slice(0, 80) : '';
+  const lock   = LockService.getScriptLock();
+  lock.waitLock(20000);
+  let r;
+  try {
+    const seen = refKey && cache.get(refKey);
+    if (seen) return jsonOk({ orderId: seen });
+
+    if (!isOrdersEnabled()) {
+      return jsonOk({ ok: false, paused: true,
+        message: "We're not taking orders right now. Check back soon!" });
+    }
+
+    if (data.deliveryDate && !isDateOrderable(data.deliveryDate)) {
+      return jsonOk({ ok: false, paused: true,
+        message: "Orders for that date are now closed. Please choose an available date." });
+    }
+
+    r = insertOrderRow(data, {});
+    if (refKey) cache.put(refKey, r.orderId, 21600); // 6h — CacheService max
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
   }
 
-  const r = insertOrderRow(data, {});
-
-  notifyNewOrder(r.orderId, data, r.aptKey, r.q250, r.q500, r.q750, r.q1kg,
-    r.totalGrams, r.totalRs, r.prevGrams, r.newGrams, '', r.deliveryFee, r.coupon);
-
+  notifyOrderSafely(r, data);
   return jsonOk({ orderId: r.orderId });
+}
+
+// The row is already saved by the time this runs, so a Telegram hiccup
+// must not surface as an order failure (the phone would re-send it).
+function notifyOrderSafely(r, data) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      notifyNewOrder(r.orderId, data, r.aptKey, r.q250, r.q500, r.q750, r.q1kg,
+        r.totalGrams, r.totalRs, r.prevGrams, r.newGrams, '', r.deliveryFee, r.coupon);
+      return;
+    } catch (err) {
+      Logger.log('Order alert failed (attempt ' + attempt + ') for ' + r.orderId + ': ' + err);
+      if (attempt === 1) Utilities.sleep(2000);
+    }
+  }
 }
 
 // Writes one order row into the correct apartment sheet. Used by one-off
@@ -458,6 +495,20 @@ function handleCreateRzpOrder(data) {
   const amountPaise = parseInt(data.amount);
   if (!amountPaise || amountPaise < 100) return jsonError('invalid amount');
 
+  // One entry per delivery day, same shape as an 'order' payload.
+  const groups = Array.isArray(data.orders) ? data.orders : [];
+  if (groups.length) {
+    // Refuse before taking money, not after.
+    if (!isOrdersEnabled()) {
+      return jsonOk({ ok: false, paused: true,
+        message: "We're not taking orders right now. Check back soon!" });
+    }
+    if (groups.some(g => !isDateOrderable(g.deliveryDate))) {
+      return jsonOk({ ok: false, paused: true,
+        message: 'That delivery date has closed. Please refresh the page and try again.' });
+    }
+  }
+
   const keyId  = getRzpKeyId();
   const secret = getRzpSecret();
   if (!keyId || !secret) return jsonError('Razorpay not configured');
@@ -483,7 +534,167 @@ function handleCreateRzpOrder(data) {
     return jsonError('Razorpay: ' + (rzp.error?.description || 'unknown error'));
   }
 
+  // Park the details before the customer pays. If this throws, checkout
+  // never opens — better than a payment with no order behind it.
+  if (groups.length) savePendingOrder(rzp.id, amountPaise / 100, groups);
+
   return jsonOk({ rzp_order_id: rzp.id, key_id: keyId });
+}
+
+// ── PENDING ONLINE ORDERS ─────────────────────────────────────
+// Online orders wait in the Pending tab from the moment checkout opens.
+// They become real orders (apartment tab + Telegram alert) only once
+// Razorpay confirms the payment: normally when the customer's phone
+// reports back, otherwise via reconcilePendingPayments(), because phones
+// often never return from the UPI app. Nothing else reads this tab, so
+// unpaid checkouts never reach the ops app, totals or vendor maths.
+
+const PENDING_HEADERS = ['Timestamp','RZP Order ID','Name','Phone','Address',
+  'Amount (₹)','Status','RZP Payment ID','Order IDs','Details'];
+const PEND_COL = { TIMESTAMP: 1, RZP_ORDER_ID: 2, STATUS: 7, PAYMENT_ID: 8, ORDER_IDS: 9, DETAILS: 10 };
+const PENDING_UNPAID_KEEP_HOURS = 48;
+const PENDING_SAVED_KEEP_DAYS   = 30;  // so a late re-send is still recognised
+
+function savePendingOrder(rzpOrderId, amountRs, groups) {
+  const sheet = getOrCreate(SpreadsheetApp.openById(SHEET_ID), 'Pending');
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(PENDING_HEADERS);
+    sheet.getRange(1, 1, 1, PENDING_HEADERS.length).setFontWeight('bold');
+  }
+  const g = groups[0];
+  sheet.appendRow([new Date(), rzpOrderId, g.name, g.phone, g.address,
+    amountRs, 'Unpaid', '', '', JSON.stringify(groups)]);
+}
+
+function rzpGet(path) {
+  const response = UrlFetchApp.fetch('https://api.razorpay.com/v1/' + path, {
+    muteHttpExceptions: true,
+    headers: { 'Authorization': 'Basic ' + Utilities.base64Encode(getRzpKeyId() + ':' + getRzpSecret()) },
+  });
+  if (response.getResponseCode() !== 200) {
+    throw new Error('Razorpay HTTP ' + response.getResponseCode() + ' for ' + path);
+  }
+  return JSON.parse(response.getContentText());
+}
+
+// The payment that settles this Razorpay order, or null. An authorized
+// (not yet captured) payment counts only when the phone has just named it:
+// capture normally lands seconds later.
+function findRzpPayment(rzpOrderId, claimedPaymentId) {
+  const items = rzpGet('orders/' + encodeURIComponent(rzpOrderId) + '/payments').items || [];
+  return items.find(p => p.status === 'captured')
+      || items.find(p => p.status === 'authorized' && p.id === claimedPaymentId)
+      || null;
+}
+
+/**
+ * Turns one Pending entry into real order rows, exactly once.
+ * Returns { found, saved, orderIds }. found:false = no such entry;
+ * saved:false = payment not confirmed yet, the reconcile job will retry.
+ */
+function settlePendingOrder(rzpOrderId, claimedPaymentId, recovered) {
+  const created = [];
+  let orderIds  = [];
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sheet = SpreadsheetApp.openById(SHEET_ID).getSheetByName('Pending');
+    if (!sheet || sheet.getLastRow() < 2) return { found: false, saved: false, orderIds };
+    const rows  = sheet.getRange(2, 1, sheet.getLastRow() - 1, PENDING_HEADERS.length).getValues();
+    const i     = rows.findIndex(r => r[PEND_COL.RZP_ORDER_ID - 1] === rzpOrderId);
+    if (i < 0) return { found: false, saved: false, orderIds };
+
+    const row = rows[i], rowIndex = i + 2;
+    orderIds  = String(row[PEND_COL.ORDER_IDS - 1] || '').split(',').filter(Boolean);
+    if (row[PEND_COL.STATUS - 1] === 'Saved') return { found: true, saved: true, orderIds };
+
+    let payment = null;
+    try { payment = findRzpPayment(rzpOrderId, claimedPaymentId); }
+    catch (err) { Logger.log('Payment check failed: ' + err); }
+    if (!payment) return { found: true, saved: false, orderIds };
+
+    sheet.getRange(rowIndex, PEND_COL.PAYMENT_ID).setValue(payment.id);
+    const groups = JSON.parse(row[PEND_COL.DETAILS - 1]);
+    // Order IDs are written after each row, so a run that dies halfway
+    // resumes at the next delivery instead of repeating the first.
+    for (let n = orderIds.length; n < groups.length; n++) {
+      const data = rollToOpenDate({ ...groups[n],
+        paymentStatus: 'Paid Online', rzpPaymentId: payment.id });
+      const r = insertOrderRow(data, {});
+      orderIds.push(r.orderId);
+      sheet.getRange(rowIndex, PEND_COL.ORDER_IDS).setValue(orderIds.join(','));
+      created.push({ r, data });
+    }
+    sheet.getRange(rowIndex, PEND_COL.STATUS).setValue('Saved');
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+    created.forEach(({ r, data }) => {
+      notifyOrderSafely(r, data);
+      if (!recovered && !data.movedFrom) return;
+      const num = String(r.orderId).replace(/^DB0*/, '');
+      const why = data.movedFrom
+        ? `Paid too late for ${esc(data.movedFrom)}, so moved to <b>${esc(data.deliveryLabel)}</b>. Please tell the customer.`
+        : 'Payment came in but the customer\'s phone never confirmed it. Recovered automatically.';
+      try { tg(`ℹ️ <b>Order #${num}</b>\n${why}`); } catch (_) {}
+    });
+  }
+  return { found: true, saved: true, orderIds };
+}
+
+// If the paid-for day has already arrived or passed, use the next open
+// one. Saturday Specials only ever move to a Saturday.
+function rollToOpenDate(data) {
+  if (isDateOrderable(data.deliveryDate)) return data;
+  const x = parseExtras(data);
+  const needsSat = !!(x.chaap || x.ghee || x.butter || x.khoya);
+  const next = nextDeliveryDates(4).find(d => d.open && (!needsSat || d.label.startsWith('Sat')));
+  if (!next) return data;
+  return { ...data, deliveryDate: next.date, deliveryLabel: next.label, movedFrom: data.deliveryLabel };
+}
+
+/**
+ * Every 5 minutes (see setupTriggers): saves any order that was paid for
+ * but never reported by the customer's phone, and clears out old entries.
+ */
+function reconcilePendingPayments() {
+  const sheet = SpreadsheetApp.openById(SHEET_ID).getSheetByName('Pending');
+  if (!sheet || sheet.getLastRow() < 2) return;
+  const now      = Date.now();
+  const hourly   = new Date().getMinutes() < 5;
+  const rows     = sheet.getRange(2, 1, sheet.getLastRow() - 1, PENDING_HEADERS.length).getValues();
+  const expired  = [];
+
+  rows.forEach(row => {
+    const id       = row[PEND_COL.RZP_ORDER_ID - 1];
+    const ageHours = (now - new Date(row[PEND_COL.TIMESTAMP - 1]).getTime()) / 3600000;
+    if (!id) return;
+    if (row[PEND_COL.STATUS - 1] === 'Saved') {
+      if (ageHours > PENDING_SAVED_KEEP_DAYS * 24) expired.push(id);
+      return;
+    }
+    if (ageHours < 0.05) return;           // 3 min: let the phone report first
+    if (ageHours > 2 && !hourly) return;   // old checkouts: hourly is plenty
+    try {
+      // Ask outside the lock — most of these are simply unpaid.
+      if (findRzpPayment(id, '')) settlePendingOrder(id, '', true);
+      else if (ageHours > PENDING_UNPAID_KEEP_HOURS) expired.push(id);
+    } catch (err) {
+      Logger.log('Reconcile failed for ' + id + ': ' + err);
+    }
+  });
+
+  if (!expired.length) return;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const ids = sheet.getRange(2, PEND_COL.RZP_ORDER_ID, sheet.getLastRow() - 1, 1).getValues();
+    for (let i = ids.length - 1; i >= 0; i--) {
+      if (expired.includes(ids[i][0])) sheet.deleteRow(i + 2);
+    }
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 const ORDER_HEADERS = ['Timestamp','Order ID','Name','Phone','Address','Map URL',
@@ -1733,6 +1944,10 @@ function setupTriggers() {
   // apartments and both upcoming delivery dates, every single day.
   ScriptApp.newTrigger('sendDailyTotals')
     .timeBased().atHour(21).everyDays(1).create();
+
+  // Paid-but-unreported online orders: see reconcilePendingPayments
+  ScriptApp.newTrigger('reconcilePendingPayments')
+    .timeBased().everyMinutes(5).create();
 
   Logger.log('Triggers set up successfully.');
 }

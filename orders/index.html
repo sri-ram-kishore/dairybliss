@@ -1524,38 +1524,51 @@ function groupItemsLabel(g) {
   return parts.join(', ');
 }
 
-async function sendToSheet(d, payStatus, rzpPaymentId) {
-  const groups = buildDeliveryGroups(d);
-  for (const [gi, g] of groups.entries()) {
-    const payload = {
-      action:        'order',
-      name:          d.name,
-      phone:         d.phone,
-      address:       `${d.apartment}, ${d.flat}`,
-      mapUrl:        '',
-      deliveryDate:  g.isoDate,
-      deliveryLabel: g.label,
-      deliveryFee:   gi === 0 ? (d.deliveryFee || 0) : 0,
-      coupon:        d.coupon || '',
-      q250:  g.q250,
-      q500:  g.q500,
-      q750:  g.q750 || 0,
-      q1kg:  g.q1kg,
-      qChaap:  g.qChaap,
-      qGhee:   g.qGhee,
-      qButter: g.qButter,
-      qKhoya:  g.qKhoya,
-      paymentMethod: d.payLabel,
-      paymentStatus: payStatus,
-      rzpPaymentId:  rzpPaymentId || '',
-    };
+// One backend payload per delivery day.
+function buildOrderPayloads(d, payStatus) {
+  return buildDeliveryGroups(d).map((g, gi) => ({
+    action:        'order',
+    name:          d.name,
+    phone:         d.phone,
+    address:       `${d.apartment}, ${d.flat}`,
+    mapUrl:        '',
+    deliveryDate:  g.isoDate,
+    deliveryLabel: g.label,
+    deliveryFee:   gi === 0 ? (d.deliveryFee || 0) : 0,
+    coupon:        d.coupon || '',
+    q250:  g.q250,
+    q500:  g.q500,
+    q750:  g.q750 || 0,
+    q1kg:  g.q1kg,
+    qChaap:  g.qChaap,
+    qGhee:   g.qGhee,
+    qButter: g.qButter,
+    qKhoya:  g.qKhoya,
+    paymentMethod: d.payLabel,
+    paymentStatus: payStatus,
+    // Lets the backend recognise a re-send of the same order
+    clientRef: `${Date.now()}-${Math.random().toString(36).slice(2)}-${gi}`,
+  }));
+}
+
+// Resolves to the backend's answer; throws unless it really was the
+// backend answering (older service workers fake a reply when offline).
+async function postOrder(payload) {
+  const resp = await fetch(CONFIG.WEBHOOK_URL, {
+    method: 'POST', redirect: 'follow', keepalive: true,
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json();
+  if (!data.paused && !('orderId' in data)) throw new Error(data.error || 'Order not saved');
+  return data;
+}
+
+async function sendToSheet(d, payStatus, rzpPaymentId, rzpOrderId) {
+  for (const base of buildOrderPayloads(d, payStatus)) {
+    const payload = { ...base, rzpPaymentId: rzpPaymentId || '', rzpOrderId: rzpOrderId || '' };
     try {
-      const resp = await fetch(CONFIG.WEBHOOK_URL, {
-        method: 'POST', redirect: 'follow',
-        headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify(payload),
-      });
-      const data = await resp.json();
+      const data = await postOrder(payload);
       if (data.paused) return false;
     } catch {
       const q = JSON.parse(localStorage.getItem('db_q') || '[]');
@@ -1594,9 +1607,17 @@ async function openRazorpay(d) {
       method:   'POST',
       redirect: 'follow',
       headers:  { 'Content-Type': 'text/plain' },
-      body:     JSON.stringify({ action: 'create_rzp_order', amount: d.amount * 100 }),
+      // The backend parks the order details before payment opens, so a
+      // paid order survives even if this page never gets control back.
+      body:     JSON.stringify({ action: 'create_rzp_order', amount: d.amount * 100,
+                                 orders: buildOrderPayloads(d, '') }),
     });
     const data = await resp.json();
+    if (data.paused) {
+      setBusy(false);
+      showToast(data.message || "Sorry, we're not taking orders right now. Please try again later.");
+      return;
+    }
     if (!data.ok) throw new Error(data.error || 'Could not create order');
 
     const rzp = new Razorpay({
@@ -1610,7 +1631,7 @@ async function openRazorpay(d) {
       theme:       { color: '#3d7a1a' },
       handler: async function(response) {
         showConfirmation(d, 'Paid Online');
-        const ok = await sendToSheet(d, 'Paid Online', response.razorpay_payment_id);
+        const ok = await sendToSheet(d, 'Paid Online', response.razorpay_payment_id, data.rzp_order_id);
         if (!ok) showToast('Payment received but order paused — please contact us.');
       },
       modal: { ondismiss: function() { setBusy(false); } },
@@ -1863,11 +1884,8 @@ async function retryQueuedOrders() {
   const fail = [];
   for (const order of q) {
     try {
-      await fetch(CONFIG.WEBHOOK_URL, {
-        method: 'POST', redirect: 'follow',
-        headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify(order),
-      });
+      const data = await postOrder(order);
+      if (data.paused) showToast(`Your order for ${order.deliveryLabel} could not be placed. Please contact us.`);
     } catch (_) { fail.push(order); }
   }
   localStorage.setItem('db_q', JSON.stringify(fail));
